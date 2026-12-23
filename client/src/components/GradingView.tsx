@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Ban, Check, EyeOff, Lock } from 'lucide-react';
 import type { RoomState } from '../types';
 import { emitAck } from '../lib/socket';
+import { resolveImageUrl } from '../lib/api';
 import { playRevealSound, playVoteSound } from '../lib/sound';
 import { AvatarBadge } from './AvatarBadge';
 
@@ -131,7 +132,7 @@ export const GradingView: React.FC<GradingViewProps> = ({ room, currentPlayerId,
                 <>
                   <div className="rounded-xl overflow-hidden bg-black border border-white/10 aspect-video flex items-center justify-center">
                     <img
-                      src={sub.imageUrl}
+                      src={resolveImageUrl(sub.imageUrl)}
                       alt={`Resposta de ${opp.name}`}
                       className="max-h-full max-w-full object-contain"
                     />
@@ -229,7 +230,7 @@ export const GradingView: React.FC<GradingViewProps> = ({ room, currentPlayerId,
       {mySubmission?.imageUrl && (
         <div className="p-4 rounded-2xl bg-[#0a0a0a] border border-white/10 flex items-center gap-4">
           <img
-            src={mySubmission.imageUrl}
+            src={resolveImageUrl(mySubmission.imageUrl)}
             alt="Sua resposta"
             className="w-24 h-16 object-cover rounded-lg border border-white/10 bg-black shrink-0"
           />

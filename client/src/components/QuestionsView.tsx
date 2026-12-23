@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Lock, Sparkles, Send } from 'lucide-react';
 import type { RoomState } from '../types';
 import { emitAck } from '../lib/socket';
+import { apiUrl } from '../lib/api';
 
 interface QuestionsViewProps {
   room: RoomState;
@@ -26,7 +27,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({ room, currentPlaye
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    fetch('/api/questions/categories')
+    fetch(apiUrl('/api/questions/categories'))
       .then((r) => r.json())
       .then((d) => setCategories(d.categories || ['Todas']))
       .catch(() => {});
@@ -35,7 +36,7 @@ export const QuestionsView: React.FC<QuestionsViewProps> = ({ room, currentPlaye
   const handleSuggestOne = async (index: number) => {
     try {
       const res = await fetch(
-        `/api/questions/suggestions?category=${encodeURIComponent(selectedCategory)}&count=1`
+        apiUrl(`/api/questions/suggestions?category=${encodeURIComponent(selectedCategory)}&count=1`)
       );
       const data = await res.json();
       if (data.questions?.[0]) {

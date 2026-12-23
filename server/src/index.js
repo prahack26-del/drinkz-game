@@ -18,7 +18,23 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SUPABASE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'drinkz-uploads';
 const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB) || 8;
-const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || '*';
+const CLIENT_ORIGIN = (process.env.CLIENT_ORIGIN || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:5173')).trim();
+
+const allowedOrigins = CLIENT_ORIGIN === '*'
+  ? '*'
+  : CLIENT_ORIGIN.split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+function corsOriginValidator(origin, callback) {
+  if (!origin) return callback(null, true);
+  if (allowedOrigins === '*') return callback(null, true);
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  if (allowedOrigins.includes(cleanOrigin)) {
+    return callback(null, true);
+  }
+  return callback(new Error(`Origem não permitida pelo CORS: ${origin}`));
+}
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   throw new Error('SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY são obrigatórios. Configure-os no arquivo .env ou nas variáveis de ambiente.');
@@ -28,15 +44,17 @@ const app = express();
 const server = http.createServer(app);
 
 app.use(cors({
-  origin: CLIENT_ORIGIN === '*' ? true : CLIENT_ORIGIN.split(',').map((s) => s.trim()),
+  origin: corsOriginValidator,
   credentials: true
 }));
 app.use(express.json({ limit: '2mb' }));
 
 const io = new Server(server, {
+  transports: ['websocket', 'polling'],
   cors: {
-    origin: CLIENT_ORIGIN === '*' ? true : CLIENT_ORIGIN.split(',').map((s) => s.trim()),
-    methods: ['GET', 'POST']
+    origin: corsOriginValidator,
+    methods: ['GET', 'POST'],
+    credentials: true
   }
 });
 
@@ -276,6 +294,7 @@ app.get('/api/submissions/:id/image', async (req, res) => {
     const { buffer, contentType } = await store.downloadPrivateImage(sub.image_url);
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.send(buffer);
   } catch (err) {
     res.status(500).json({ error: err.message });

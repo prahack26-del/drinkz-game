@@ -1,5 +1,6 @@
 import { io, Socket } from 'socket.io-client';
 import type { SessionData } from '../types';
+import { API_BASE_URL } from './api';
 
 const SESSION_KEY = 'drinkz_game_session';
 const PLAYER_ID_KEY = 'drinkz_game_player_id';
@@ -8,11 +9,12 @@ let socketInstance: Socket | null = null;
 
 export function getSocket(): Socket {
   if (!socketInstance) {
-    socketInstance = io({
+    socketInstance = io(API_BASE_URL || undefined, {
       autoConnect: true,
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000
+      reconnectionDelay: 1000,
+      transports: ['websocket', 'polling']
     });
   }
   return socketInstance;

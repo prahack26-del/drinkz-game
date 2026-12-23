@@ -34,6 +34,7 @@ import { StatsModal } from './components/StatsModal';
 import { HowToPlayModal } from './components/HowToPlayModal';
 import { AVATAR_OPTIONS, AvatarBadge } from './components/AvatarBadge';
 import { isSoundMuted, setSoundMuted } from './lib/sound';
+import { apiUrl } from './lib/api';
 
 export function App() {
   const [session, setSession] = useState<SessionData | null>(() => loadSession());
@@ -116,7 +117,7 @@ export function App() {
     setSubmitting(true);
     try {
       const playerId = getOrCreatePersistentPlayerId();
-      const res = await fetch('/api/rooms', {
+      const res = await fetch(apiUrl('/api/rooms'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ playerName: playerName.trim(), playerId, avatar })
@@ -151,7 +152,7 @@ export function App() {
     setSubmitting(true);
     try {
       const playerId = getOrCreatePersistentPlayerId();
-      const res = await fetch('/api/rooms/join', {
+      const res = await fetch(apiUrl('/api/rooms/join'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

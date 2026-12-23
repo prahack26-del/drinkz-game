@@ -67,18 +67,30 @@ npm test
 
 ---
 
-## 5. Publicar no Render
+## 5. Publicar em Produção (Vercel + Render)
+
+### Backend no Render (`https://drinkz-game.onrender.com`)
 
 1. **Build Command**:
    ```bash
-   npm install && npm --prefix server install && npm --prefix client install && npm run build
+   npm install && npm --prefix server install
    ```
 2. **Start Command**:
    ```bash
    npm start
    ```
-3. **Environment Variables no Render**:
+3. **Health Check Path**: `/api/health`
+4. **Environment Variables no Render**:
    - `NODE_ENV` = `production`
    - `SUPABASE_URL` = URL do seu projeto Supabase
-   - `SUPABASE_SERVICE_ROLE_KEY` = Chave `service_role` do Supabase
-   - `CLIENT_ORIGIN` = URL pública do seu app no Render (ex: `https://drinkz-game.onrender.com`) ou `*`
+   - `SUPABASE_SERVICE_ROLE_KEY` = Chave `service_role` do Supabase (nunca usar no frontend)
+   - `SUPABASE_STORAGE_BUCKET` = `drinkz-uploads`
+   - `CLIENT_ORIGIN` = URL exata do seu frontend no Vercel (ex: `https://drinkz-game.vercel.app`, ou múltiplas separadas por vírgula)
+
+### Frontend no Vercel (`client/`)
+
+1. Configure o **Root Directory** no Vercel como `client`.
+2. **Framework Preset**: `Vite` (`Build Command`: `npm run build`, `Output Directory`: `dist`).
+3. O arquivo `client/vercel.json` já configura o rewrite SPA para evitar erro 404 ao atualizar rotas internas.
+4. **Environment Variables no Vercel**:
+   - `VITE_API_URL` = `https://drinkz-game.onrender.com`

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowRight, Trophy } from 'lucide-react';
 import type { RoomState } from '../types';
 import { emitAck } from '../lib/socket';
+import { resolveImageUrl } from '../lib/api';
 
 interface RoundResultViewProps {
   room: RoomState;
@@ -86,7 +87,7 @@ export const RoundResultView: React.FC<RoundResultViewProps> = ({
 
               {sub?.imageUrl ? (
                 <div className="rounded-xl overflow-hidden bg-black border border-white/10 aspect-video flex items-center justify-center">
-                  <img src={sub.imageUrl} alt={player.name} className="max-h-full max-w-full object-contain" />
+                  <img src={resolveImageUrl(sub.imageUrl)} alt={player.name} className="max-h-full max-w-full object-contain" />
                 </div>
               ) : (
                 <div className="rounded-xl bg-neutral-950 border border-white/10 aspect-video flex items-center justify-center text-xs text-neutral-500">

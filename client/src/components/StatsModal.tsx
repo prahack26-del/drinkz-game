@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { History, X } from 'lucide-react';
 import type { MatchHistoryEntry } from '../types';
+import { apiUrl } from '../lib/api';
 
 interface StatsModalProps {
   open: boolean;
@@ -14,7 +15,7 @@ export const StatsModal: React.FC<StatsModalProps> = ({ open, onClose }) => {
   useEffect(() => {
     if (!open) return;
     setLoading(true);
-    fetch('/api/history')
+    fetch(apiUrl('/api/history'))
       .then((r) => r.json())
       .then((histData) => {
         setHistory(histData.history || []);

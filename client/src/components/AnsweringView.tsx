@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Check, EyeOff, Image as ImageIcon, Link2, Lock, Trash2, Upload } from 'lucide-react';
 import type { RoomState } from '../types';
 import { emitAck } from '../lib/socket';
+import { apiUrl, resolveImageUrl } from '../lib/api';
 import { playConfirmSound } from '../lib/sound';
 
 interface AnsweringViewProps {
@@ -60,7 +61,7 @@ export const AnsweringView: React.FC<AnsweringViewProps> = ({
     try {
       const formData = new FormData();
       formData.append('image', file);
-      const res = await fetch(`/api/rooms/${room.code}/upload`, {
+      const res = await fetch(apiUrl(`/api/rooms/${room.code}/upload`), {
         method: 'POST',
         headers: { 'x-player-token': playerToken },
         body: formData
@@ -82,7 +83,7 @@ export const AnsweringView: React.FC<AnsweringViewProps> = ({
     setUploading(true);
     setPreviewError(null);
     try {
-      const res = await fetch('/api/images/resolve', {
+      const res = await fetch(apiUrl('/api/images/resolve'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: raw })
@@ -147,7 +148,7 @@ export const AnsweringView: React.FC<AnsweringViewProps> = ({
   };
 
   const opponents = room.players.filter((p) => p.playerId !== currentPlayerId);
-  const displayPreviewUrl = mySub?.imageUrl || pendingPreviewUrl;
+  const displayPreviewUrl = mySub?.imageUrl ? resolveImageUrl(mySub.imageUrl) : pendingPreviewUrl;
 
   return (
     <div className="space-y-6">

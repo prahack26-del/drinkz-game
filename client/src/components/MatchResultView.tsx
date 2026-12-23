@@ -3,6 +3,7 @@ import confetti from 'canvas-confetti';
 import { ArrowLeft, Crown, Image as ImageIcon, MessageSquare, RotateCcw, Scale, Trophy } from 'lucide-react';
 import type { RoomState } from '../types';
 import { emitAck } from '../lib/socket';
+import { resolveImageUrl } from '../lib/api';
 import { playVictorySound } from '../lib/sound';
 
 interface MatchResultViewProps {
@@ -146,7 +147,7 @@ export const MatchResultView: React.FC<MatchResultViewProps> = ({
               >
                 <div className="aspect-video bg-black flex items-center justify-center">
                   <img
-                    src={img.imageUrl}
+                    src={resolveImageUrl(img.imageUrl)}
                     alt={img.questionText}
                     className="max-h-full max-w-full object-contain"
                   />
