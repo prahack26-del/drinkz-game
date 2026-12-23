@@ -79,16 +79,30 @@ const upload = multer({
 
 // --- REST API ---
 
-app.get('/api/health', async (_req, res) => {
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'up',
+    database: 'supabase',
+    time: Date.now()
+  });
+});
+
+app.get('/api/health/db', async (_req, res) => {
   try {
-    await store.testConnection();
-    res.json({
+    await store.testConnection(2500);
+    res.status(200).json({
       ok: true,
       database: 'supabase',
       time: Date.now()
     });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    res.status(503).json({
+      ok: false,
+      database: 'supabase',
+      error: err.message,
+      time: Date.now()
+    });
   }
 });
 
@@ -426,6 +440,6 @@ if (fs.existsSync(clientDist)) {
   });
 }
 
-server.listen(PORT, () => {
-  console.log(`Drinkz Game Server running on http://localhost:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Drinkz Game Server running on http://0.0.0.0:${PORT}`);
 });

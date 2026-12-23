@@ -6,6 +6,21 @@ function assertNoError(error, context) {
   }
 }
 
+function createTimeoutFetch(defaultTimeoutMs = 8000) {
+  return async (url, options = {}) => {
+    if (options.signal) {
+      return fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), defaultTimeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 class SupabaseStore {
   constructor(url, serviceRoleKey, bucketName = 'drinkz-uploads') {
     if (!url || !serviceRoleKey) {
@@ -14,7 +29,8 @@ class SupabaseStore {
     this.bucketName = bucketName;
     this.bucketEnsured = false;
     this.client = createClient(url, serviceRoleKey, {
-      auth: { persistSession: false, autoRefreshToken: false }
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: createTimeoutFetch(8000) }
     });
   }
 
@@ -55,10 +71,26 @@ class SupabaseStore {
     };
   }
 
-  async testConnection() {
-    const { error } = await this.client.from('rooms').select('code').limit(1);
-    assertNoError(error, 'testConnection');
-    return true;
+  async testConnection(timeoutMs = 2500) {
+    let timer;
+    try {
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timeout ao conectar ao Supabase (${timeoutMs}ms).`));
+        }, timeoutMs);
+      });
+      const queryPromise = this.client
+        .from('rooms')
+        .select('code')
+        .limit(1)
+        .then(({ error }) => {
+          assertNoError(error, 'testConnection');
+          return true;
+        });
+      return await Promise.race([queryPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // --- Players Profile ---
