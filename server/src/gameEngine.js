@@ -7,7 +7,7 @@ const DEFAULT_SETTINGS = {
   gradingDurationSec: 90,
   maxPlayers: 8,
   tieBreakerMode: 'stats', // 'stats' (round_wins + speed) | 'share'
-  gradingAbsenceRule: 'ignore', // 'ignore' (average of received grades) | 'penalty' (-2.0 pts if missed grading)
+  gradingAbsenceRule: 'ignore', // 'ignore' | 'penalty'
   allowSuggestedQuestions: true
 };
 
@@ -35,10 +35,10 @@ function shuffleArray(arr) {
 }
 
 class GameEngine {
-  constructor(db, onRoomUpdated = () => {}) {
-    this.db = db;
+  constructor(store, onRoomUpdated = () => {}) {
+    this.store = store;
     this.onRoomUpdated = onRoomUpdated;
-    this.timers = new Map(); // roomCode -> Timeout
+    this.timers = new Map();
   }
 
   clearTimer(roomCode) {
@@ -52,43 +52,57 @@ class GameEngine {
   schedulePhaseTimeout(roomCode, delayMs, expectedPhase, expectedRound) {
     this.clearTimer(roomCode);
     const safeDelay = Math.max(250, delayMs);
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       this.timers.delete(roomCode);
-      const room = this.getRoomRaw(roomCode);
-      if (!room || room.status === 'paused' || room.status === 'finished') return;
-      if (room.phase !== expectedPhase || room.current_round !== expectedRound) return;
+      try {
+        const room = await this.store.getRoom(roomCode);
+        if (!room || room.status === 'paused' || room.status === 'finished') return;
+        if (room.phase !== expectedPhase || room.current_round !== expectedRound) return;
 
-      if (expectedPhase === 'answering') {
-        this.transitionToGrading(roomCode, 'Tempo da rodada esgotado! Imagens reveladas para avaliação.');
-      } else if (expectedPhase === 'grading') {
-        this.finalizeRoundGrading(roomCode, 'Tempo de avaliação encerrado!');
-      } else if (expectedPhase === 'round_result') {
-        this.advanceFromRoundResult(roomCode);
+        if (expectedPhase === 'answering') {
+          await this.transitionToGrading(roomCode, 'Tempo da rodada esgotado! Imagens reveladas para avaliação.');
+        } else if (expectedPhase === 'grading') {
+          await this.finalizeRoundGrading(roomCode, 'Tempo de avaliação encerrado!');
+        } else if (expectedPhase === 'round_result') {
+          await this.advanceFromRoundResult(roomCode);
+        }
+      } catch (err) {
+        console.error('Timer error:', err);
       }
     }, safeDelay);
     this.timers.set(roomCode, timer);
   }
 
-  ensurePlayerProfile(playerId, name) {
+  async ensurePlayerProfile(playerId, name) {
     const now = Date.now();
-    const existing = this.db.prepare('SELECT * FROM players_profile WHERE player_id = ?').get(playerId);
+    const existing = await this.store.getProfile(playerId);
     if (!existing) {
-      this.db.prepare(`
-        INSERT INTO players_profile (player_id, name, created_at, updated_at)
-        VALUES (?, ?, ?, ?)
-      `).run(playerId, name, now, now);
+      await this.store.upsertProfile({
+        player_id: playerId,
+        name,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        matches_played: 0,
+        total_points: 0,
+        rounds_won: 0,
+        reactions_received: 0,
+        fastest_submit_ms: null,
+        achievements: [],
+        created_at: now,
+        updated_at: now
+      });
     } else if (existing.name !== name) {
-      this.db.prepare('UPDATE players_profile SET name = ?, updated_at = ? WHERE player_id = ?')
-        .run(name, now, playerId);
+      await this.store.updateProfile(playerId, { name, updated_at: now });
     }
   }
 
-  createRoom({ playerName, playerId = null, avatar = 'user', settings = {} }) {
+  async createRoom({ playerName, playerId = null, avatar = 'user', settings = {} }) {
     const cleanName = String(playerName || '').trim().slice(0, 24);
     if (!cleanName) throw new Error('Nome do jogador é obrigatório.');
 
     let code = generateRoomCode();
-    while (this.getRoomRaw(code)) {
+    while (await this.store.getRoom(code)) {
       code = generateRoomCode();
     }
 
@@ -97,17 +111,40 @@ class GameEngine {
     const now = Date.now();
     const mergedSettings = this.sanitizeSettings({ ...DEFAULT_SETTINGS, ...settings });
 
-    this.ensurePlayerProfile(pid, cleanName);
+    await this.ensurePlayerProfile(pid, cleanName);
 
-    this.db.prepare(`
-      INSERT INTO rooms (code, host_id, status, phase, settings, current_round, total_rounds, created_at, updated_at)
-      VALUES (?, ?, 'lobby', 'lobby', ?, 0, 0, ?, ?)
-    `).run(code, pid, JSON.stringify(mergedSettings), now, now);
+    await this.store.insertRoom({
+      code,
+      host_id: pid,
+      status: 'lobby',
+      phase: 'lobby',
+      settings: mergedSettings,
+      current_round: 0,
+      total_rounds: 0,
+      phase_started_at: null,
+      phase_ends_at: null,
+      paused_remaining_ms: null,
+      paused_from_phase: null,
+      created_at: now,
+      updated_at: now
+    });
 
-    this.db.prepare(`
-      INSERT INTO room_players (id, room_code, player_id, player_token, name, is_host, avatar, joined_at)
-      VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-    `).run(generateId(), code, pid, token, cleanName, String(avatar || 'user').slice(0, 16), now);
+    await this.store.insertRoomPlayer({
+      id: generateId(),
+      room_code: code,
+      player_id: pid,
+      player_token: token,
+      name: cleanName,
+      is_host: true,
+      score: 0,
+      round_wins: 0,
+      total_submit_ms: 0,
+      submit_count: 0,
+      questions_ready: false,
+      connected: true,
+      avatar: String(avatar || 'user').slice(0, 16),
+      joined_at: now
+    });
 
     return {
       roomCode: code,
@@ -116,22 +153,19 @@ class GameEngine {
     };
   }
 
-  joinRoom({ roomCode, playerName, playerId = null, playerToken = null, avatar = 'user' }) {
+  async joinRoom({ roomCode, playerName, playerId = null, playerToken = null, avatar = 'user' }) {
     const code = String(roomCode || '').trim();
     if (!/^\d{4}$/.test(code)) {
       throw new Error('O código da sala deve conter exatamente 4 números (ex: 0937).');
     }
-    const room = this.getRoomRaw(code);
+    const room = await this.store.getRoom(code);
     if (!room) throw new Error('Sala não encontrada. Verifique o código.');
 
-    // Reconnection via playerToken
     if (playerToken) {
-      const byToken = this.db.prepare(
-        'SELECT * FROM room_players WHERE room_code = ? AND player_token = ?'
-      ).get(code, playerToken);
+      const byToken = await this.store.getRoomPlayerByToken(code, playerToken);
       if (byToken) {
-        this.db.prepare('UPDATE room_players SET connected = 1 WHERE id = ?').run(byToken.id);
-        this.onRoomUpdated(code);
+        await this.store.updateRoomPlayer(byToken.id, { connected: true });
+        await this.onRoomUpdated(code);
         return {
           roomCode: code,
           playerId: byToken.player_id,
@@ -144,9 +178,8 @@ class GameEngine {
     const cleanName = String(playerName || '').trim().slice(0, 24);
     if (!cleanName) throw new Error('Nome do jogador é obrigatório.');
 
-    const settings = JSON.parse(room.settings);
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(code);
-    if (players.length >= settings.maxPlayers) {
+    const players = await this.store.getRoomPlayers(code);
+    if (players.length >= room.settings.maxPlayers) {
       throw new Error('A sala já atingiu o limite máximo de jogadores.');
     }
 
@@ -163,14 +196,26 @@ class GameEngine {
     const token = generateToken();
     const now = Date.now();
 
-    this.ensurePlayerProfile(pid, cleanName);
+    await this.ensurePlayerProfile(pid, cleanName);
 
-    this.db.prepare(`
-      INSERT INTO room_players (id, room_code, player_id, player_token, name, is_host, avatar, joined_at)
-      VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-    `).run(generateId(), code, pid, token, cleanName, String(avatar || 'user').slice(0, 16), now);
+    await this.store.insertRoomPlayer({
+      id: generateId(),
+      room_code: code,
+      player_id: pid,
+      player_token: token,
+      name: cleanName,
+      is_host: false,
+      score: 0,
+      round_wins: 0,
+      total_submit_ms: 0,
+      submit_count: 0,
+      questions_ready: false,
+      connected: true,
+      avatar: String(avatar || 'user').slice(0, 16),
+      joined_at: now
+    });
 
-    this.onRoomUpdated(code);
+    await this.onRoomUpdated(code);
 
     return {
       roomCode: code,
@@ -180,19 +225,15 @@ class GameEngine {
     };
   }
 
-  authenticatePlayer(roomCode, playerToken) {
+  async authenticatePlayer(roomCode, playerToken) {
     if (!roomCode || !playerToken) return null;
-    const code = String(roomCode).trim().toUpperCase();
-    return this.db.prepare(
-      'SELECT * FROM room_players WHERE room_code = ? AND player_token = ?'
-    ).get(code, playerToken) || null;
+    const code = String(roomCode).trim();
+    return this.store.getRoomPlayerByToken(code, playerToken);
   }
 
-  setPlayerConnection(roomCode, playerId, connected) {
-    this.db.prepare(
-      'UPDATE room_players SET connected = ? WHERE room_code = ? AND player_id = ?'
-    ).run(connected ? 1 : 0, roomCode, playerId);
-    this.onRoomUpdated(roomCode);
+  async setPlayerConnection(roomCode, playerId, connected) {
+    await this.store.updateRoomPlayerByIds(roomCode, playerId, { connected: Boolean(connected) });
+    await this.onRoomUpdated(roomCode);
   }
 
   sanitizeSettings(raw) {
@@ -211,131 +252,123 @@ class GameEngine {
     };
   }
 
-  updateSettings(roomCode, playerToken, newSettings) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async updateSettings(roomCode, playerToken, newSettings) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode alterar as regras.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'lobby') throw new Error('Configurações só podem ser alteradas no lobby.');
 
-    const current = JSON.parse(room.settings);
-    const merged = this.sanitizeSettings({ ...current, ...newSettings });
-    this.db.prepare('UPDATE rooms SET settings = ?, updated_at = ? WHERE code = ?')
-      .run(JSON.stringify(merged), Date.now(), roomCode);
+    const merged = this.sanitizeSettings({ ...room.settings, ...newSettings });
+    await this.store.updateRoom(roomCode, { settings: merged, updated_at: Date.now() });
 
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
     return merged;
   }
 
-  startMatch(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async startMatch(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode iniciar a partida.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'lobby') throw new Error('A partida já foi iniciada.');
 
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(roomCode);
+    const players = await this.store.getRoomPlayers(roomCode);
     if (players.length < 2) throw new Error('São necessários pelo menos 2 jogadores para iniciar.');
 
-    this.db.prepare(`
-      UPDATE rooms SET status = 'creating_questions', phase = 'questions', updated_at = ? WHERE code = ?
-    `).run(Date.now(), roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: 'creating_questions',
+      phase: 'questions',
+      updated_at: Date.now()
+    });
 
-    this.addSystemChat(roomCode, 'Partida iniciada! Hora de criar as perguntas secretas.');
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  submitQuestions(roomCode, playerToken, questionsList) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async submitQuestions(roomCode, playerToken, questionsList) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'questions') throw new Error('Não está na fase de criação de perguntas.');
 
-    const settings = JSON.parse(room.settings);
-    if (!Array.isArray(questionsList) || questionsList.length !== settings.questionsPerPlayer) {
-      throw new Error(`Envie exatamente ${settings.questionsPerPlayer} pergunta(s).`);
+    if (!Array.isArray(questionsList) || questionsList.length !== room.settings.questionsPerPlayer) {
+      throw new Error(`Envie exatamente ${room.settings.questionsPerPlayer} pergunta(s).`);
     }
 
     const cleaned = questionsList.map((q) => ({
+      id: generateId(),
+      room_code: roomCode,
+      author_id: player.player_id,
       text: String(q.text || '').trim().slice(0, 180),
-      category: String(q.category || 'Personalizada').trim().slice(0, 40)
+      category: String(q.category || 'Personalizada').trim().slice(0, 40),
+      order_index: null
     }));
 
     if (cleaned.some((q) => q.text.length < 4)) {
       throw new Error('Cada pergunta deve ter pelo menos 4 caracteres.');
     }
 
-    this.db.prepare('DELETE FROM questions WHERE room_code = ? AND author_id = ?')
-      .run(roomCode, player.player_id);
+    await this.store.replacePlayerQuestions(roomCode, player.player_id, cleaned);
+    await this.store.updateRoomPlayer(player.id, { questions_ready: true });
 
-    const insertStmt = this.db.prepare(`
-      INSERT INTO questions (id, room_code, author_id, text, category, order_index)
-      VALUES (?, ?, ?, ?, ?, NULL)
-    `);
-
-    for (const q of cleaned) {
-      insertStmt.run(generateId(), roomCode, player.player_id, q.text, q.category);
-    }
-
-    this.db.prepare('UPDATE room_players SET questions_ready = 1 WHERE id = ?').run(player.id);
-
-    // Check if all players are ready
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(roomCode);
-    const allReady = players.every((p) => p.questions_ready === 1);
-    if (allReady) {
-      this.startRounds(roomCode);
+    const players = await this.store.getRoomPlayers(roomCode);
+    if (players.every((p) => p.questions_ready)) {
+      await this.startRounds(roomCode);
     } else {
-      this.onRoomUpdated(roomCode);
+      await this.onRoomUpdated(roomCode);
     }
   }
 
-  startRounds(roomCode) {
-    const allQuestions = this.db.prepare('SELECT * FROM questions WHERE room_code = ?').all(roomCode);
+  async startRounds(roomCode) {
+    const allQuestions = await this.store.getQuestions(roomCode);
     if (allQuestions.length === 0) throw new Error('Nenhuma pergunta cadastrada.');
 
     const shuffled = shuffleArray(allQuestions);
-    const updateOrder = this.db.prepare('UPDATE questions SET order_index = ? WHERE id = ?');
-    shuffled.forEach((q, idx) => {
-      updateOrder.run(idx + 1, q.id);
+    for (let idx = 0; idx < shuffled.length; idx++) {
+      await this.store.updateQuestionOrder(shuffled[idx].id, idx + 1);
+    }
+
+    await this.store.updateRoom(roomCode, {
+      status: 'playing',
+      total_rounds: shuffled.length,
+      current_round: 0,
+      updated_at: Date.now()
     });
 
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = 'playing', total_rounds = ?, current_round = 0, updated_at = ?
-      WHERE code = ?
-    `).run(shuffled.length, Date.now(), roomCode);
-
-    this.startNextRound(roomCode);
+    await this.startNextRound(roomCode);
   }
 
-  startNextRound(roomCode) {
-    const room = this.getRoomRaw(roomCode);
+  async startNextRound(roomCode) {
+    const room = await this.store.getRoom(roomCode);
     if (!room) return;
 
     const nextRound = room.current_round + 1;
     if (nextRound > room.total_rounds) {
-      this.finishMatch(roomCode);
+      await this.finishMatch(roomCode);
       return;
     }
 
-    const settings = JSON.parse(room.settings);
     const now = Date.now();
-    const endsAt = now + settings.roundDurationSec * 1000;
+    const durationMs = room.settings.roundDurationSec * 1000;
+    const endsAt = now + durationMs;
 
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = 'playing', phase = 'answering', current_round = ?,
-          phase_started_at = ?, phase_ends_at = ?, paused_remaining_ms = NULL, paused_from_phase = NULL, updated_at = ?
-      WHERE code = ?
-    `).run(nextRound, now, endsAt, now, roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: 'playing',
+      phase: 'answering',
+      current_round: nextRound,
+      phase_started_at: now,
+      phase_ends_at: endsAt,
+      paused_remaining_ms: null,
+      paused_from_phase: null,
+      updated_at: now
+    });
 
-    this.addSystemChat(roomCode, `Rodada ${nextRound} de ${room.total_rounds} iniciada! Busque sua imagem.`);
-    this.schedulePhaseTimeout(roomCode, settings.roundDurationSec * 1000, 'answering', nextRound);
-    this.onRoomUpdated(roomCode);
+    this.schedulePhaseTimeout(roomCode, durationMs, 'answering', nextRound);
+    await this.onRoomUpdated(roomCode);
   }
 
-  submitImage(roomCode, playerToken, { imageSource, imageUrl }) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async submitImage(roomCode, playerToken, { imageSource, imageUrl }) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'answering' || room.status === 'paused') {
       throw new Error('Não é possível enviar imagem agora.');
     }
@@ -346,157 +379,136 @@ class GameEngine {
       throw new Error('Informe uma URL válida começando com http:// ou https://');
     }
 
-    const existing = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ? AND player_id = ?'
-    ).get(roomCode, room.current_round, player.player_id);
-
-    if (existing && existing.confirmed === 1) {
+    const existing = await this.store.getPlayerSubmission(roomCode, room.current_round, player.player_id);
+    if (existing && existing.confirmed) {
       throw new Error('Você já confirmou sua resposta nesta rodada.');
     }
 
     const now = Date.now();
     const durationMs = Math.max(0, now - (room.phase_started_at || now));
 
-    if (existing) {
-      this.db.prepare(`
-        UPDATE submissions
-        SET image_source = ?, image_url = ?, submitted_at = ?, submit_duration_ms = ?
-        WHERE id = ?
-      `).run(imageSource, cleanUrl, now, durationMs, existing.id);
-    } else {
-      this.db.prepare(`
-        INSERT INTO submissions (id, room_code, round_number, player_id, image_source, image_url, confirmed, submitted_at, submit_duration_ms)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
-      `).run(generateId(), roomCode, room.current_round, player.player_id, imageSource, cleanUrl, now, durationMs);
-    }
+    await this.store.upsertSubmission({
+      id: existing ? existing.id : generateId(),
+      room_code: roomCode,
+      round_number: room.current_round,
+      player_id: player.player_id,
+      image_source: imageSource,
+      image_url: cleanUrl,
+      confirmed: false,
+      submitted_at: now,
+      submit_duration_ms: durationMs
+    });
 
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
     return { ok: true };
   }
 
-  clearSubmission(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async clearSubmission(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'answering' || room.status === 'paused') {
       throw new Error('Não é possível remover a imagem agora.');
     }
 
-    const existing = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ? AND player_id = ?'
-    ).get(roomCode, room.current_round, player.player_id);
-
-    if (existing && existing.confirmed === 1) {
+    const existing = await this.store.getPlayerSubmission(roomCode, room.current_round, player.player_id);
+    if (existing && existing.confirmed) {
       throw new Error('Você já confirmou sua resposta nesta rodada.');
     }
 
     if (existing) {
-      this.db.prepare('DELETE FROM submissions WHERE id = ?').run(existing.id);
-      this.onRoomUpdated(roomCode);
+      await this.store.deleteSubmission(existing.id);
+      await this.onRoomUpdated(roomCode);
     }
     return { ok: true };
   }
 
-  confirmSubmission(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async confirmSubmission(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'answering' || room.status === 'paused') {
       throw new Error('Não é possível confirmar agora.');
     }
 
-    const sub = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ? AND player_id = ?'
-    ).get(roomCode, room.current_round, player.player_id);
-
+    const sub = await this.store.getPlayerSubmission(roomCode, room.current_round, player.player_id);
     if (!sub) {
       throw new Error('Envie uma imagem antes de confirmar.');
     }
 
-    this.db.prepare('UPDATE submissions SET confirmed = 1 WHERE id = ?').run(sub.id);
+    await this.store.updateSubmission(sub.id, { confirmed: true });
 
-    // Check if all players in the room confirmed
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(roomCode);
-    const confirmedSubs = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ? AND confirmed = 1'
-    ).all(roomCode, room.current_round);
+    const players = await this.store.getRoomPlayers(roomCode);
+    const subs = await this.store.getSubmissions(roomCode, room.current_round);
+    const confirmedCount = subs.filter((s) => s.confirmed).length;
 
-    if (confirmedSubs.length >= players.length) {
-      this.transitionToGrading(roomCode, 'Todos confirmaram! Imagens reveladas para avaliação.');
+    if (confirmedCount >= players.length) {
+      await this.transitionToGrading(roomCode, 'Todos confirmaram! Imagens reveladas para avaliação.');
     } else {
-      this.onRoomUpdated(roomCode);
+      await this.onRoomUpdated(roomCode);
     }
   }
 
-  transitionToGrading(roomCode, reasonText = 'Imagens reveladas para avaliação!') {
+  async transitionToGrading(roomCode, reasonText = 'Imagens reveladas para avaliação!') {
     this.clearTimer(roomCode);
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'answering') return;
 
-    const subs = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ?'
-    ).all(roomCode, room.current_round);
+    const subs = await this.store.getSubmissions(roomCode, room.current_round);
+    const players = await this.store.getRoomPlayers(roomCode);
 
-    // Update submit timing stats for players who submitted
     for (const s of subs) {
-      this.db.prepare(`
-        UPDATE room_players
-        SET total_submit_ms = total_submit_ms + ?, submit_count = submit_count + 1
-        WHERE room_code = ? AND player_id = ?
-      `).run(s.submit_duration_ms, roomCode, s.player_id);
+      const pRow = players.find((p) => p.player_id === s.player_id);
+      if (pRow) {
+        await this.store.updateRoomPlayer(pRow.id, {
+          total_submit_ms: pRow.total_submit_ms + s.submit_duration_ms,
+          submit_count: pRow.submit_count + 1
+        });
+      }
 
       if (s.submit_duration_ms <= 10000) {
-        this.unlockAchievement(s.player_id, 'SPEED_DEMON');
+        await this.unlockAchievement(s.player_id, 'SPEED_DEMON');
       }
-      const profile = this.db.prepare('SELECT fastest_submit_ms FROM players_profile WHERE player_id = ?').get(s.player_id);
+      const profile = await this.store.getProfile(s.player_id);
       if (profile && (profile.fastest_submit_ms === null || s.submit_duration_ms < profile.fastest_submit_ms)) {
-        this.db.prepare('UPDATE players_profile SET fastest_submit_ms = ? WHERE player_id = ?')
-          .run(s.submit_duration_ms, s.player_id);
+        await this.store.updateProfile(s.player_id, { fastest_submit_ms: s.submit_duration_ms });
       }
     }
 
-    // If 0 submissions, skip grading directly to round_result
     if (subs.length === 0) {
-      this.db.prepare(`
-        UPDATE rooms SET phase = 'grading', updated_at = ? WHERE code = ?
-      `).run(Date.now(), roomCode);
-      this.finalizeRoundGrading(roomCode, 'Ninguém enviou imagem nesta rodada.');
+      await this.store.updateRoom(roomCode, { phase: 'grading', updated_at: Date.now() });
+      await this.finalizeRoundGrading(roomCode, 'Ninguém enviou imagem nesta rodada.');
       return;
     }
 
-    const settings = JSON.parse(room.settings);
     const now = Date.now();
-    const gradingDurationMs = (settings.gradingDurationSec || 90) * 1000;
-    this.db.prepare(`
-      UPDATE rooms
-      SET phase = 'grading', phase_started_at = ?, phase_ends_at = ?, updated_at = ?
-      WHERE code = ?
-    `).run(now, now + gradingDurationMs, now, roomCode);
+    const gradingDurationMs = (room.settings.gradingDurationSec || 90) * 1000;
+    await this.store.updateRoom(roomCode, {
+      phase: 'grading',
+      phase_started_at: now,
+      phase_ends_at: now + gradingDurationMs,
+      updated_at: now
+    });
 
-    this.addSystemChat(roomCode, reasonText);
+    await this.addSystemChat(roomCode, reasonText);
     this.schedulePhaseTimeout(roomCode, gradingDurationMs, 'grading', room.current_round);
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  getExpectedGradesCount(roomCode, roundNumber) {
-    const players = this.db.prepare('SELECT player_id FROM room_players WHERE room_code = ?').all(roomCode);
-    const subs = this.db.prepare('SELECT player_id FROM submissions WHERE room_code = ? AND round_number = ?')
-      .all(roomCode, roundNumber);
+  computeExpectedGradesCount(players, subs) {
     let expected = 0;
     for (const p of players) {
       for (const s of subs) {
-        if (s.player_id !== p.player_id) {
-          expected += 1;
-        }
+        if (s.player_id !== p.player_id) expected += 1;
       }
     }
     return expected;
   }
 
-  submitGrade(roomCode, playerToken, targetPlayerId, rawScore) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async submitGrade(roomCode, playerToken, targetPlayerId, rawScore) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'grading' || room.status === 'paused') {
       throw new Error('A avaliação não está aberta no momento.');
     }
@@ -505,9 +517,7 @@ class GameEngine {
       throw new Error('Você não pode avaliar a própria imagem.');
     }
 
-    const targetSub = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ? AND player_id = ?'
-    ).get(roomCode, room.current_round, targetPlayerId);
+    const targetSub = await this.store.getPlayerSubmission(roomCode, room.current_round, targetPlayerId);
     if (!targetSub) {
       throw new Error('Este jogador não enviou imagem nesta rodada.');
     }
@@ -518,82 +528,82 @@ class GameEngine {
     }
     const cleanScore = Math.round(numScore * 10) / 10;
 
-    const existing = this.db.prepare(
-      'SELECT * FROM grades WHERE room_code = ? AND round_number = ? AND grader_id = ? AND target_player_id = ?'
-    ).get(roomCode, room.current_round, player.player_id, targetPlayerId);
-
+    const existing = await this.store.getGrade(roomCode, room.current_round, player.player_id, targetPlayerId);
     if (existing) {
       throw new Error('Você já confirmou sua nota para esta imagem. Não é possível alterar.');
     }
 
-    this.db.prepare(`
-      INSERT INTO grades (id, room_code, round_number, grader_id, target_player_id, score, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(generateId(), roomCode, room.current_round, player.player_id, targetPlayerId, cleanScore, Date.now());
+    await this.store.insertGrade({
+      id: generateId(),
+      room_code: roomCode,
+      round_number: room.current_round,
+      grader_id: player.player_id,
+      target_player_id: targetPlayerId,
+      score: cleanScore,
+      created_at: Date.now()
+    });
 
-    const expectedTotal = this.getExpectedGradesCount(roomCode, room.current_round);
-    const currentGrades = this.db.prepare(
-      'SELECT * FROM grades WHERE room_code = ? AND round_number = ?'
-    ).all(roomCode, room.current_round);
+    const players = await this.store.getRoomPlayers(roomCode);
+    const subs = await this.store.getSubmissions(roomCode, room.current_round);
+    const expectedTotal = this.computeExpectedGradesCount(players, subs);
+    const currentGrades = await this.store.getGrades(roomCode, room.current_round);
 
     if (currentGrades.length >= expectedTotal) {
-      this.finalizeRoundGrading(roomCode, 'Todas as avaliações foram confirmadas!');
+      await this.finalizeRoundGrading(roomCode, 'Todas as avaliações foram confirmadas!');
     } else {
-      this.onRoomUpdated(roomCode);
+      await this.onRoomUpdated(roomCode);
     }
   }
 
-  addReaction(roomCode, playerToken, targetPlayerId, emoji) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async addReaction(roomCode, playerToken, targetPlayerId, emoji) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || (room.phase !== 'grading' && room.phase !== 'round_result')) {
       throw new Error('Reações só estão disponíveis após a revelação.');
     }
     if (!VALID_EMOJIS.includes(emoji)) throw new Error('Emoji inválido.');
 
-    const existing = this.db.prepare(
-      'SELECT * FROM reactions WHERE room_code = ? AND round_number = ? AND target_player_id = ? AND reactor_id = ?'
-    ).get(roomCode, room.current_round, targetPlayerId, player.player_id);
-
+    const existing = await this.store.getReaction(roomCode, room.current_round, targetPlayerId, player.player_id);
     if (existing) {
       if (existing.emoji === emoji) {
-        this.db.prepare('DELETE FROM reactions WHERE id = ?').run(existing.id);
+        await this.store.deleteReaction(existing.id);
       } else {
-        this.db.prepare('UPDATE reactions SET emoji = ? WHERE id = ?').run(emoji, existing.id);
+        await this.store.updateReaction(existing.id, emoji);
       }
     } else {
-      this.db.prepare(`
-        INSERT INTO reactions (id, room_code, round_number, target_player_id, reactor_id, emoji)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(generateId(), roomCode, room.current_round, targetPlayerId, player.player_id, emoji);
+      await this.store.insertReaction({
+        id: generateId(),
+        room_code: roomCode,
+        round_number: room.current_round,
+        target_player_id: targetPlayerId,
+        reactor_id: player.player_id,
+        emoji
+      });
 
       if (targetPlayerId !== player.player_id) {
-        this.db.prepare('UPDATE players_profile SET reactions_received = reactions_received + 1 WHERE player_id = ?')
-          .run(targetPlayerId);
-        const prof = this.db.prepare('SELECT reactions_received FROM players_profile WHERE player_id = ?').get(targetPlayerId);
-        if (prof && prof.reactions_received >= 5) {
-          this.unlockAchievement(targetPlayerId, 'CROWD_FAVORITE');
+        const prof = await this.store.getProfile(targetPlayerId);
+        if (prof) {
+          const nextReactions = (prof.reactions_received || 0) + 1;
+          await this.store.updateProfile(targetPlayerId, { reactions_received: nextReactions });
+          if (nextReactions >= 5) {
+            await this.unlockAchievement(targetPlayerId, 'CROWD_FAVORITE');
+          }
         }
       }
     }
 
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  finalizeRoundGrading(roomCode, reasonText = 'Rodada encerrada!') {
+  async finalizeRoundGrading(roomCode, reasonText = 'Rodada encerrada!') {
     this.clearTimer(roomCode);
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'grading') return;
 
-    const settings = JSON.parse(room.settings);
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(roomCode);
-    const subs = this.db.prepare(
-      'SELECT * FROM submissions WHERE room_code = ? AND round_number = ?'
-    ).all(roomCode, room.current_round);
-    const grades = this.db.prepare(
-      'SELECT * FROM grades WHERE room_code = ? AND round_number = ?'
-    ).all(roomCode, room.current_round);
+    const players = await this.store.getRoomPlayers(roomCode);
+    const subs = await this.store.getSubmissions(roomCode, room.current_round);
+    const grades = await this.store.getGrades(roomCode, room.current_round);
 
     const submittedIds = new Set(subs.map((s) => s.player_id));
     const roundAverages = {};
@@ -618,8 +628,7 @@ class GameEngine {
     for (const p of players) {
       let earned = submittedIds.has(p.player_id) ? (roundAverages[p.player_id] || 0) : 0;
 
-      // Absence rule: if player missed grading an opponent who submitted
-      if (settings.gradingAbsenceRule === 'penalty') {
+      if (room.settings.gradingAbsenceRule === 'penalty') {
         const expectedForPlayer = subs.filter((s) => s.player_id !== p.player_id).length;
         const givenByPlayer = grades.filter((g) => g.grader_id === p.player_id).length;
         if (givenByPlayer < expectedForPlayer) {
@@ -627,55 +636,58 @@ class GameEngine {
         }
       }
 
+      const patch = {};
       if (roundWinners.includes(p.player_id)) {
-        this.db.prepare('UPDATE room_players SET round_wins = round_wins + 1 WHERE id = ?').run(p.id);
+        patch.round_wins = p.round_wins + 1;
       }
-
       if (earned > 0) {
-        this.db.prepare('UPDATE room_players SET score = ROUND(score + ?, 2) WHERE id = ?').run(earned, p.id);
+        patch.score = Math.round((p.score + earned) * 100) / 100;
+      }
+      if (Object.keys(patch).length > 0) {
+        await this.store.updateRoomPlayer(p.id, patch);
       }
     }
 
     const now = Date.now();
     const resultDurationMs = 20 * 1000;
-    this.db.prepare(`
-      UPDATE rooms
-      SET phase = 'round_result', phase_started_at = ?, phase_ends_at = ?, updated_at = ?
-      WHERE code = ?
-    `).run(now, now + resultDurationMs, now, roomCode);
+    await this.store.updateRoom(roomCode, {
+      phase: 'round_result',
+      phase_started_at: now,
+      phase_ends_at: now + resultDurationMs,
+      updated_at: now
+    });
 
-    this.addSystemChat(roomCode, reasonText);
+    await this.addSystemChat(roomCode, reasonText);
     this.schedulePhaseTimeout(roomCode, resultDurationMs, 'round_result', room.current_round);
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  advanceFromRoundResult(roomCode, playerToken = null) {
+  async advanceFromRoundResult(roomCode, playerToken = null) {
     if (playerToken) {
-      const player = this.authenticatePlayer(roomCode, playerToken);
+      const player = await this.authenticatePlayer(roomCode, playerToken);
       if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode avançar manualmente.');
     }
     this.clearTimer(roomCode);
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase !== 'round_result') return;
 
     if (room.current_round >= room.total_rounds) {
-      this.finishMatch(roomCode);
+      await this.finishMatch(roomCode);
     } else {
-      this.startNextRound(roomCode);
+      await this.startNextRound(roomCode);
     }
   }
 
-  finishMatch(roomCode) {
+  async finishMatch(roomCode) {
     this.clearTimer(roomCode);
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.phase === 'match_result') return;
 
-    const settings = JSON.parse(room.settings);
-    const players = this.db.prepare('SELECT * FROM room_players WHERE room_code = ?').all(roomCode);
+    const players = await this.store.getRoomPlayers(roomCode);
 
     const ranked = [...players].sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      if (settings.tieBreakerMode === 'stats') {
+      if (room.settings.tieBreakerMode === 'stats') {
         if (b.round_wins !== a.round_wins) return b.round_wins - a.round_wins;
         const avgA = a.submit_count > 0 ? a.total_submit_ms / a.submit_count : Number.MAX_SAFE_INTEGER;
         const avgB = b.submit_count > 0 ? b.total_submit_ms / b.submit_count : Number.MAX_SAFE_INTEGER;
@@ -689,7 +701,7 @@ class GameEngine {
     let isDraw = false;
 
     if (top && second && top.score === second.score) {
-      if (settings.tieBreakerMode === 'share') {
+      if (room.settings.tieBreakerMode === 'share') {
         isDraw = true;
       } else {
         const avgTop = top.submit_count > 0 ? top.total_submit_ms / top.submit_count : Number.MAX_SAFE_INTEGER;
@@ -701,11 +713,13 @@ class GameEngine {
     }
 
     const now = Date.now();
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = 'finished', phase = 'match_result', phase_started_at = ?, phase_ends_at = NULL, updated_at = ?
-      WHERE code = ?
-    `).run(now, now, roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: 'finished',
+      phase: 'match_result',
+      phase_started_at: now,
+      phase_ends_at: null,
+      updated_at: now
+    });
 
     const summary = ranked.map((p, idx) => ({
       playerId: p.player_id,
@@ -718,73 +732,69 @@ class GameEngine {
       rank: idx + 1
     }));
 
-    this.db.prepare(`
-      INSERT INTO match_history (id, room_code, winner_id, winner_name, is_draw, total_rounds, players_summary, finished_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      generateId(),
-      roomCode,
-      isDraw ? null : (top ? top.player_id : null),
-      isDraw ? 'Empate' : (top ? top.name : null),
-      isDraw ? 1 : 0,
-      room.total_rounds,
-      JSON.stringify(summary),
-      now
-    );
+    await this.store.insertMatchHistory({
+      id: generateId(),
+      room_code: roomCode,
+      winner_id: isDraw ? null : (top ? top.player_id : null),
+      winner_name: isDraw ? 'Empate' : (top ? top.name : null),
+      is_draw: isDraw,
+      total_rounds: room.total_rounds,
+      players_summary: summary,
+      finished_at: now
+    });
 
-    // Update profiles & achievements
     for (const p of ranked) {
       const won = !isDraw && top && p.player_id === top.player_id;
       const drew = isDraw && top && p.score === top.score;
       const lost = !won && !drew;
 
-      this.db.prepare(`
-        UPDATE players_profile
-        SET matches_played = matches_played + 1,
-            wins = wins + ?,
-            losses = losses + ?,
-            draws = draws + ?,
-            total_points = total_points + ?,
-            rounds_won = rounds_won + ?,
-            updated_at = ?
-        WHERE player_id = ?
-      `).run(won ? 1 : 0, lost ? 1 : 0, drew ? 1 : 0, p.score, p.round_wins, now, p.player_id);
+      const prof = await this.store.getProfile(p.player_id);
+      if (prof) {
+        const matchesPlayed = (prof.matches_played || 0) + 1;
+        await this.store.updateProfile(p.player_id, {
+          matches_played: matchesPlayed,
+          wins: (prof.wins || 0) + (won ? 1 : 0),
+          losses: (prof.losses || 0) + (lost ? 1 : 0),
+          draws: (prof.draws || 0) + (drew ? 1 : 0),
+          total_points: Math.round(((prof.total_points || 0) + p.score) * 100) / 100,
+          rounds_won: (prof.rounds_won || 0) + p.round_wins,
+          updated_at: now
+        });
 
-      if (won) {
-        this.unlockAchievement(p.player_id, 'FIRST_WIN');
-        if (room.total_rounds > 0 && p.round_wins === room.total_rounds) {
-          this.unlockAchievement(p.player_id, 'UNDEFEATED');
+        if (won) {
+          await this.unlockAchievement(p.player_id, 'FIRST_WIN');
+          if (room.total_rounds > 0 && p.round_wins === room.total_rounds) {
+            await this.unlockAchievement(p.player_id, 'UNDEFEATED');
+          }
         }
-      }
-      const prof = this.db.prepare('SELECT matches_played FROM players_profile WHERE player_id = ?').get(p.player_id);
-      if (prof && prof.matches_played >= 5) {
-        this.unlockAchievement(p.player_id, 'VETERAN');
+        if (matchesPlayed >= 5) {
+          await this.unlockAchievement(p.player_id, 'VETERAN');
+        }
       }
     }
 
-    this.addSystemChat(
+    await this.addSystemChat(
       roomCode,
       isDraw ? 'Partida encerrada em EMPATE!' : `Partida encerrada! ${top ? top.name : ''} venceu!`
     );
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  unlockAchievement(playerId, achievementId) {
+  async unlockAchievement(playerId, achievementId) {
     if (!ACHIEVEMENTS[achievementId]) return;
-    const prof = this.db.prepare('SELECT achievements FROM players_profile WHERE player_id = ?').get(playerId);
+    const prof = await this.store.getProfile(playerId);
     if (!prof) return;
-    const current = JSON.parse(prof.achievements || '[]');
+    const current = Array.isArray(prof.achievements) ? [...prof.achievements] : [];
     if (!current.includes(achievementId)) {
       current.push(achievementId);
-      this.db.prepare('UPDATE players_profile SET achievements = ?, updated_at = ? WHERE player_id = ?')
-        .run(JSON.stringify(current), Date.now(), playerId);
+      await this.store.updateProfile(playerId, { achievements: current, updated_at: Date.now() });
     }
   }
 
-  pauseGame(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async pauseGame(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode pausar.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.status === 'paused' || room.status === 'finished' || room.phase === 'lobby') {
       throw new Error('Não é possível pausar nesta fase.');
     }
@@ -792,106 +802,116 @@ class GameEngine {
     this.clearTimer(roomCode);
     const remaining = room.phase_ends_at ? Math.max(1000, room.phase_ends_at - Date.now()) : null;
 
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = 'paused', paused_remaining_ms = ?, paused_from_phase = ?, phase_ends_at = NULL, updated_at = ?
-      WHERE code = ?
-    `).run(remaining, room.phase, Date.now(), roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: 'paused',
+      paused_remaining_ms: remaining,
+      paused_from_phase: room.phase,
+      phase_ends_at: null,
+      updated_at: Date.now()
+    });
 
-    this.addSystemChat(roomCode, 'Partida pausada pelo anfitrião.');
-    this.onRoomUpdated(roomCode);
+    await this.addSystemChat(roomCode, 'Partida pausada pelo anfitrião.');
+    await this.onRoomUpdated(roomCode);
   }
 
-  resumeGame(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async resumeGame(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode retomar.');
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room || room.status !== 'paused') throw new Error('A partida não está pausada.');
 
     const now = Date.now();
     const remaining = room.paused_remaining_ms;
     const endsAt = remaining ? now + remaining : null;
 
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = 'playing', phase_ends_at = ?, paused_remaining_ms = NULL, paused_from_phase = NULL, updated_at = ?
-      WHERE code = ?
-    `).run(endsAt, now, roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: 'playing',
+      phase_ends_at: endsAt,
+      paused_remaining_ms: null,
+      paused_from_phase: null,
+      updated_at: now
+    });
 
     if (remaining) {
       this.schedulePhaseTimeout(roomCode, remaining, room.phase, room.current_round);
     }
 
-    this.addSystemChat(roomCode, 'Partida retomada!');
-    this.onRoomUpdated(roomCode);
+    await this.addSystemChat(roomCode, 'Partida retomada!');
+    await this.onRoomUpdated(roomCode);
   }
 
-  endGameEarly(roomCode, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async endGameEarly(roomCode, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode encerrar a partida.');
-    this.finishMatch(roomCode);
+    await this.finishMatch(roomCode);
   }
 
-  playAgain(roomCode, playerToken, mode = 'lobby') {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async playAgain(roomCode, playerToken, mode = 'lobby') {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player || !player.is_host) throw new Error('Apenas o anfitrião pode reiniciar a sala.');
 
     this.clearTimer(roomCode);
-    this.db.prepare('DELETE FROM questions WHERE room_code = ?').run(roomCode);
-    this.db.prepare('DELETE FROM submissions WHERE room_code = ?').run(roomCode);
-    this.db.prepare('DELETE FROM grades WHERE room_code = ?').run(roomCode);
-    this.db.prepare('DELETE FROM reactions WHERE room_code = ?').run(roomCode);
-    this.db.prepare(`
-      UPDATE room_players
-      SET score = 0, round_wins = 0, total_submit_ms = 0, submit_count = 0, questions_ready = 0
-      WHERE room_code = ?
-    `).run(roomCode);
+    await this.store.deleteQuestions(roomCode);
+    await this.store.deleteSubmissions(roomCode);
+    await this.store.deleteGrades(roomCode);
+    await this.store.deleteReactions(roomCode);
+    await this.store.resetRoomPlayers(roomCode);
 
     const nextStatus = mode === 'rematch' ? 'creating_questions' : 'lobby';
     const nextPhase = mode === 'rematch' ? 'questions' : 'lobby';
 
-    this.db.prepare(`
-      UPDATE rooms
-      SET status = ?, phase = ?, current_round = 0, total_rounds = 0,
-          phase_started_at = NULL, phase_ends_at = NULL, paused_remaining_ms = NULL, paused_from_phase = NULL, updated_at = ?
-      WHERE code = ?
-    `).run(nextStatus, nextPhase, Date.now(), roomCode);
+    await this.store.updateRoom(roomCode, {
+      status: nextStatus,
+      phase: nextPhase,
+      current_round: 0,
+      total_rounds: 0,
+      phase_started_at: null,
+      phase_ends_at: null,
+      paused_remaining_ms: null,
+      paused_from_phase: null,
+      updated_at: Date.now()
+    });
 
-    this.addSystemChat(
+    await this.addSystemChat(
       roomCode,
       mode === 'rematch'
         ? 'Revanche iniciada! Criem novas perguntas secretas.'
         : 'Sala reiniciada! Todos podem ajustar as regras no lobby.'
     );
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  addChatMessage(roomCode, playerToken, message) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async addChatMessage(roomCode, playerToken, message) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) throw new Error('Jogador não autenticado.');
     const clean = String(message || '').trim().slice(0, 300);
     if (!clean) return;
 
     if (clean.startsWith('/')) {
-      const reply = this.buildCommandReply(roomCode, clean);
-      this.addSystemChat(roomCode, reply);
-      this.onRoomUpdated(roomCode);
+      const reply = await this.buildCommandReply(roomCode, clean);
+      await this.addSystemChat(roomCode, reply);
+      await this.onRoomUpdated(roomCode);
       return;
     }
 
-    this.db.prepare(`
-      INSERT INTO chat_messages (id, room_code, player_id, player_name, message, is_system, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, ?)
-    `).run(generateId(), roomCode, player.player_id, player.name, clean, Date.now());
+    await this.store.insertChatMessage({
+      id: generateId(),
+      room_code: roomCode,
+      player_id: player.player_id,
+      player_name: player.name,
+      message: clean,
+      is_system: false,
+      created_at: Date.now()
+    });
 
-    this.onRoomUpdated(roomCode);
+    await this.onRoomUpdated(roomCode);
   }
 
-  buildCommandReply(roomCode, rawCommand) {
+  async buildCommandReply(roomCode, rawCommand) {
     const cmd = rawCommand.split(/\s+/)[0].toLowerCase();
-    const room = this.getRoomRaw(roomCode);
-    const settings = room ? JSON.parse(room.settings) : DEFAULT_SETTINGS;
-    const players = this.db.prepare('SELECT player_id FROM room_players WHERE room_code = ?').all(roomCode);
+    const room = await this.store.getRoom(roomCode);
+    const settings = room ? room.settings : DEFAULT_SETTINGS;
+    const players = await this.store.getRoomPlayers(roomCode);
 
     const phaseNames = {
       lobby: 'Lobby',
@@ -952,25 +972,27 @@ class GameEngine {
     }
   }
 
-  addSystemChat(roomCode, message) {
-    this.db.prepare(`
-      INSERT INTO chat_messages (id, room_code, player_id, player_name, message, is_system, created_at)
-      VALUES (?, ?, 'SYSTEM', 'Sistema', ?, 1, ?)
-    `).run(generateId(), roomCode, message, Date.now());
+  async addSystemChat(roomCode, message) {
+    await this.store.insertChatMessage({
+      id: generateId(),
+      room_code: roomCode,
+      player_id: 'SYSTEM',
+      player_name: 'Sistema',
+      message,
+      is_system: true,
+      created_at: Date.now()
+    });
   }
 
-  canAccessSubmissionImage(roomCode, submissionId, playerToken) {
-    const player = this.authenticatePlayer(roomCode, playerToken);
+  async canAccessSubmissionImage(roomCode, submissionId, playerToken) {
+    const player = await this.authenticatePlayer(roomCode, playerToken);
     if (!player) return { allowed: false, reason: 'Não autenticado.' };
-    const room = this.getRoomRaw(roomCode);
+    const room = await this.store.getRoom(roomCode);
     if (!room) return { allowed: false, reason: 'Sala não encontrada.' };
 
-    const sub = this.db.prepare('SELECT * FROM submissions WHERE id = ? AND room_code = ?')
-      .get(submissionId, roomCode);
+    const sub = await this.store.getSubmissionById(submissionId, roomCode);
     if (!sub) return { allowed: false, reason: 'Imagem não encontrada.' };
 
-    // Strict privacy check:
-    // Allowed ONLY if requester is the author OR the round is past the answering phase!
     const isAuthor = sub.player_id === player.player_id;
     const isRevealed = sub.round_number < room.current_round || room.phase !== 'answering';
 
@@ -981,38 +1003,25 @@ class GameEngine {
     return { allowed: true, submission: sub };
   }
 
-  getRoomRaw(roomCode) {
-    return this.db.prepare('SELECT * FROM rooms WHERE code = ?').get(roomCode);
-  }
-
-  getRoomStateForPlayer(roomCode, requesterPlayerId) {
-    const room = this.getRoomRaw(roomCode);
+  async getRoomStateForPlayer(roomCode, requesterPlayerId) {
+    const room = await this.store.getRoom(roomCode);
     if (!room) return null;
 
-    const settings = JSON.parse(room.settings);
-    const players = this.db.prepare(
-      'SELECT id, player_id, name, is_host, score, round_wins, total_submit_ms, submit_count, questions_ready, connected, avatar FROM room_players WHERE room_code = ? ORDER BY joined_at ASC'
-    ).all(roomCode);
-
-    const requesterRow = this.db.prepare(
-      'SELECT player_token FROM room_players WHERE room_code = ? AND player_id = ?'
-    ).get(roomCode, requesterPlayerId);
+    const players = await this.store.getRoomPlayers(roomCode);
+    const requesterRow = players.find((p) => p.player_id === requesterPlayerId);
     const requesterToken = requesterRow ? requesterRow.player_token : '';
 
+    const allQuestions = await this.store.getQuestions(roomCode);
     const currentQuestion = room.current_round > 0
-      ? this.db.prepare(
-          'SELECT id, text, category, order_index FROM questions WHERE room_code = ? AND order_index = ?'
-        ).get(roomCode, room.current_round)
+      ? allQuestions.find((q) => q.order_index === room.current_round) || null
       : null;
 
-    const myQuestions = this.db.prepare(
-      'SELECT id, text, category FROM questions WHERE room_code = ? AND author_id = ?'
-    ).all(roomCode, requesterPlayerId);
+    const myQuestions = allQuestions
+      .filter((q) => q.author_id === requesterPlayerId)
+      .map((q) => ({ id: q.id, text: q.text, category: q.category }));
 
     const rawSubs = room.current_round > 0
-      ? this.db.prepare(
-          'SELECT * FROM submissions WHERE room_code = ? AND round_number = ?'
-        ).all(roomCode, room.current_round)
+      ? await this.store.getSubmissions(roomCode, room.current_round)
       : [];
 
     const isRevealed = room.phase !== 'answering' && room.phase !== 'lobby' && room.phase !== 'questions';
@@ -1045,13 +1054,12 @@ class GameEngine {
     });
 
     const allRoundGrades = (isRevealed && room.current_round > 0)
-      ? this.db.prepare('SELECT grader_id, target_player_id, score FROM grades WHERE room_code = ? AND round_number = ?')
-          .all(roomCode, room.current_round)
+      ? await this.store.getGrades(roomCode, room.current_round)
       : [];
 
     const gradesRevealed = room.phase === 'round_result' || room.phase === 'match_result';
     const expectedGradesTotal = (room.phase === 'grading' && room.current_round > 0)
-      ? this.getExpectedGradesCount(roomCode, room.current_round)
+      ? this.computeExpectedGradesCount(players, rawSubs)
       : 0;
 
     // PRIVACY: During 'grading', ONLY return grades authored by requesterPlayerId!
@@ -1071,69 +1079,60 @@ class GameEngine {
       : [];
 
     const reactions = (isRevealed && room.current_round > 0)
-      ? this.db.prepare('SELECT target_player_id, reactor_id, emoji FROM reactions WHERE room_code = ? AND round_number = ?')
-          .all(roomCode, room.current_round)
+      ? await this.store.getReactions(roomCode, room.current_round)
       : [];
 
-    const chat = this.db.prepare(
-      'SELECT id, player_id, player_name, message, is_system, created_at FROM chat_messages WHERE room_code = ? ORDER BY created_at DESC LIMIT 50'
-    ).all(roomCode).reverse();
+    const chat = await this.store.getChatMessages(roomCode, 50);
 
     let matchResult = null;
     let roundsRecap = [];
     if (room.phase === 'match_result') {
-      const history = this.db.prepare(
-        'SELECT * FROM match_history WHERE room_code = ? ORDER BY finished_at DESC LIMIT 1'
-      ).get(roomCode);
+      const history = await this.store.getLatestMatchHistory(roomCode);
       if (history) {
         matchResult = {
           winnerId: history.winner_id,
           winnerName: history.winner_name,
           isDraw: Boolean(history.is_draw),
-          playersSummary: JSON.parse(history.players_summary)
+          playersSummary: history.players_summary
         };
       }
 
-      const allQuestions = this.db.prepare(
-        'SELECT id, text, category, order_index FROM questions WHERE room_code = ? ORDER BY order_index ASC'
-      ).all(roomCode);
-      const allSubs = this.db.prepare(
-        'SELECT * FROM submissions WHERE room_code = ?'
-      ).all(roomCode);
-      const allGrades = this.db.prepare(
-        'SELECT * FROM grades WHERE room_code = ?'
-      ).all(roomCode);
+      const allSubs = await this.store.getSubmissions(roomCode);
+      const allGrades = await this.store.getGrades(roomCode);
 
-      roundsRecap = allQuestions.map((q) => {
-        const rNum = q.order_index;
-        const rSubs = allSubs.filter((s) => s.round_number === rNum);
-        const rGrades = allGrades.filter((g) => g.round_number === rNum);
-        const avgs = {};
-        const evalCounts = {};
-        for (const s of rSubs) {
-          const rec = rGrades.filter((g) => g.target_player_id === s.player_id);
-          evalCounts[s.player_id] = rec.length;
-          avgs[s.player_id] = rec.length > 0
-            ? Math.round((rec.reduce((acc, g) => acc + g.score, 0) / rec.length) * 100) / 100
-            : 0;
-        }
-        const maxAvg = Math.max(0, ...rSubs.map((s) => avgs[s.player_id] || 0));
-        return {
-          roundNumber: rNum,
-          questionText: q.text,
-          category: q.category,
-          submissions: rSubs.map((s) => ({
-            playerId: s.player_id,
-            playerName: playerMap[s.player_id] || 'Jogador',
-            avgScore: avgs[s.player_id] || 0,
-            evalCount: evalCounts[s.player_id] || 0,
-            isWinner: maxAvg > 0 && (avgs[s.player_id] || 0) === maxAvg,
-            imageUrl: s.image_source === 'upload'
-              ? `/api/submissions/${s.id}/image?roomCode=${encodeURIComponent(roomCode)}&token=${encodeURIComponent(requesterToken)}`
-              : s.image_url
-          }))
-        };
-      });
+      roundsRecap = allQuestions
+        .filter((q) => q.order_index !== null)
+        .sort((a, b) => a.order_index - b.order_index)
+        .map((q) => {
+          const rNum = q.order_index;
+          const rSubs = allSubs.filter((s) => s.round_number === rNum);
+          const rGrades = allGrades.filter((g) => g.round_number === rNum);
+          const avgs = {};
+          const evalCounts = {};
+          for (const s of rSubs) {
+            const rec = rGrades.filter((g) => g.target_player_id === s.player_id);
+            evalCounts[s.player_id] = rec.length;
+            avgs[s.player_id] = rec.length > 0
+              ? Math.round((rec.reduce((acc, g) => acc + g.score, 0) / rec.length) * 100) / 100
+              : 0;
+          }
+          const maxAvg = Math.max(0, ...rSubs.map((s) => avgs[s.player_id] || 0));
+          return {
+            roundNumber: rNum,
+            questionText: q.text,
+            category: q.category,
+            submissions: rSubs.map((s) => ({
+              playerId: s.player_id,
+              playerName: playerMap[s.player_id] || 'Jogador',
+              avgScore: avgs[s.player_id] || 0,
+              evalCount: evalCounts[s.player_id] || 0,
+              isWinner: maxAvg > 0 && (avgs[s.player_id] || 0) === maxAvg,
+              imageUrl: s.image_source === 'upload'
+                ? `/api/submissions/${s.id}/image?roomCode=${encodeURIComponent(roomCode)}&token=${encodeURIComponent(requesterToken)}`
+                : s.image_url
+            }))
+          };
+        });
     }
 
     return {
@@ -1141,7 +1140,7 @@ class GameEngine {
       hostId: room.host_id,
       status: room.status,
       phase: room.phase,
-      settings,
+      settings: room.settings,
       currentRound: room.current_round,
       totalRounds: room.total_rounds,
       phaseEndsAt: room.phase_ends_at,
@@ -1158,7 +1157,9 @@ class GameEngine {
         avatar: p.avatar || 'user',
         avgSubmitMs: p.submit_count > 0 ? Math.round(p.total_submit_ms / p.submit_count) : null
       })),
-      currentQuestion,
+      currentQuestion: currentQuestion
+        ? { id: currentQuestion.id, text: currentQuestion.text, category: currentQuestion.category, order_index: currentQuestion.order_index }
+        : null,
       myQuestions,
       submissions,
       myGrades,
@@ -1175,30 +1176,20 @@ class GameEngine {
     };
   }
 
-  getLeaderboard(limit = 20) {
-    const rows = this.db.prepare(`
-      SELECT player_id, name, wins, losses, draws, matches_played, total_points, rounds_won, reactions_received, fastest_submit_ms, achievements
-      FROM players_profile
-      WHERE matches_played > 0
-      ORDER BY wins DESC, total_points DESC
-      LIMIT ?
-    `).all(limit);
-
+  async getLeaderboard(limit = 20) {
+    const rows = await this.store.getLeaderboard(limit);
     return rows.map((r) => ({
       ...r,
-      achievements: JSON.parse(r.achievements || '[]').map((id) => ACHIEVEMENTS[id]).filter(Boolean)
+      achievements: (r.achievements || []).map((id) => ACHIEVEMENTS[id]).filter(Boolean)
     }));
   }
 
-  getMatchHistory(limit = 20) {
-    const rows = this.db.prepare(`
-      SELECT * FROM match_history ORDER BY finished_at DESC LIMIT ?
-    `).all(limit);
-
+  async getMatchHistory(limit = 20) {
+    const rows = await this.store.getMatchHistory(limit);
     return rows.map((r) => ({
       ...r,
       isDraw: Boolean(r.is_draw),
-      playersSummary: JSON.parse(r.players_summary)
+      playersSummary: r.players_summary
     }));
   }
 }
