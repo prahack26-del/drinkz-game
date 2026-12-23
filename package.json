@@ -1,0 +1,15 @@
+{
+  "name": "drinkz-game",
+  "version": "1.0.0",
+  "description": "Drinkz Game - Multiplayer Online Image Challenge & Voting Game",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c white,gray \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "start": "node server/src/index.js",
+    "test": "node --test server/tests/*.test.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
